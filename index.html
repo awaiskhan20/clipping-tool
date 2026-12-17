@@ -40,6 +40,7 @@ let source='', name='', ready=false, busy=false, aborted=false, results=[], audi
 let zipUrls=[],galleryPage=0,ytId='',ytSession=null,remoteLoading=false;const PAGE_SIZE=48;
 const time=s=>{s=Math.max(0,Number(s)||0);return (Math.floor(s/60))+':'+String(Math.floor(s%60)).padStart(2,'0')};
 const size=n=>n>=1048576?(n/1048576).toFixed(1)+' MB':Math.ceil(n/1024)+' KB';
+const tick=()=>new Promise(r=>setTimeout(r,0));
 function controls(){document.querySelectorAll('[data-needs]').forEach(b=>b.disabled=!ready||busy);$('capture').disabled=!ready||busy;$('change').disabled=busy;$('downloadall').disabled=!results.length||busy;$('clear').disabled=!results.length||busy;$('count').textContent=results.length;$('loadURL').disabled=busy||remoteLoading;$('localmode').disabled=busy||remoteLoading;$('linkmode').disabled=busy||remoteLoading;$('ytrecord').disabled=busy||!ytId;updateFramePlan();}
 function status(msg,p=0,active=false){$('status').hidden=false;$('message').textContent=msg;$('progress').value=p;$('progress').hidden=!active;$('cancel').hidden=!active;}
 function range(){const d=video.duration||1,a=Math.max(0,Math.min(d,Number($('start').value)||0)),b=Math.max(a,Math.min(d,Number($('finish').value)||0));$('selection').style.left=a/d*100+'%';$('selection').style.width=(b-a)/d*100+'%';}
@@ -64,14 +65,30 @@ function mediaCard(r){const {url,filename,kind,detail,blob}=r;const card=documen
 function gallery(){out.replaceChildren();const pages=Math.ceil(results.length/PAGE_SIZE);galleryPage=Math.min(Math.max(0,galleryPage),Math.max(0,pages-1));$('gallerybar').hidden=!results.length;$('gallerylabel').textContent=results.length?'Showing '+(galleryPage*PAGE_SIZE+1)+'–'+Math.min(results.length,(galleryPage+1)*PAGE_SIZE)+' of '+results.length:'';$('prevpage').disabled=galleryPage===0;$('nextpage').disabled=galleryPage+1>=pages;if(!results.length){const p=document.createElement('div');p.className='noresults';p.textContent='Your clips and pictures will appear here.';out.append(p);return;}const end=results.length-galleryPage*PAGE_SIZE,start=Math.max(0,end-PAGE_SIZE);for(let i=end-1;i>=start;i--)out.append(mediaCard(results[i]));}
 $('prevpage').onclick=()=>{galleryPage--;gallery()};$('nextpage').onclick=()=>{galleryPage++;gallery()};
 function invalidateZip(){if(!zipUrls.length)return;zipUrls.forEach(u=>URL.revokeObjectURL(u));zipUrls=[];$('ziplinks').replaceChildren();$('ziparea').hidden=true;}
-function add(blob,filename,kind,detail){invalidateZip();const r={blob,filename,url:URL.createObjectURL(blob),kind,detail};results.push(r);if(galleryPage===0){out.querySelector('.noresults')?.remove();out.prepend(mediaCard(r));if(out.children.length>PAGE_SIZE)out.lastElementChild.remove();$('gallerybar').hidden=false;$('gallerylabel').textContent='Showing 1–'+Math.min(results.length,PAGE_SIZE)+' of '+results.length;$('nextpage').disabled=results.length<=PAGE_SIZE;$('prevpage').disabled=true;}else gallery();controls();}
+// FIX 1: every result is copied into a memory-backed Blob so that later
+// reads (ZIP, download) never fail with "requested file could not be read".
+async function stabilize(blob){
+ try{const buf=await blob.arrayBuffer();return new Blob([buf],{type:blob.type});}
+ catch(e){return blob;}
+}
+async function add(blob,filename,kind,detail){
+ blob=await stabilize(blob);
+ invalidateZip();const r={blob,filename,url:URL.createObjectURL(blob),kind,detail};results.push(r);
+ if(galleryPage===0){out.querySelector('.noresults')?.remove();out.prepend(mediaCard(r));if(out.children.length>PAGE_SIZE)out.lastElementChild.remove();$('gallerybar').hidden=false;$('gallerylabel').textContent='Showing 1–'+Math.min(results.length,PAGE_SIZE)+' of '+results.length;$('nextpage').disabled=results.length<=PAGE_SIZE;$('prevpage').disabled=true;}else gallery();controls();}
 $('clear').onclick=()=>{invalidateZip();results.forEach(r=>URL.revokeObjectURL(r.url));results=[];galleryPage=0;gallery();controls();};
 function picture(v,t,index=null){
  const canvas=document.createElement('canvas'),limit=$('resolution').value;
  const scale=limit==='original'?1:Math.min(1,Number(limit)/Math.max(v.videoWidth,v.videoHeight));
  canvas.width=Math.max(1,Math.round(v.videoWidth*scale));canvas.height=Math.max(1,Math.round(v.videoHeight*scale));
  canvas.getContext('2d').drawImage(v,0,0,canvas.width,canvas.height);const fmt=$('format').value,w=canvas.width,h=canvas.height;
- return new Promise((resolve,reject)=>canvas.toBlob(blob=>{canvas.width=canvas.height=1;if(!blob)return reject(Error('Could not extract frame.'));add(blob,name+'-frame-'+(index===null?'':String(index).padStart(4,'0')+'-')+t.toFixed(3)+'s.'+(fmt==='image/png'?'png':'jpg'),'image',time(t)+' · '+w+' × '+h);resolve();},fmt,.90));
+ return new Promise((resolve,reject)=>canvas.toBlob(async blob=>{
+  try{
+   canvas.width=canvas.height=1;
+   if(!blob)throw Error('Could not extract frame.');
+   await add(blob,name+'-frame-'+(index===null?'':String(index).padStart(4,'0')+'-')+t.toFixed(3)+'s.'+(fmt==='image/png'?'png':'jpg'),'image',time(t)+' · '+w+' × '+h);
+   resolve();
+  }catch(e){reject(e);}
+ },fmt,.90));
 }
 async function current(){if(!ready||busy)return;video.pause();try{if(video.seeking)await event(video,'seeked');await picture(video,video.currentTime);status('Picture extracted. Download it below.',1);}catch(e){status(e.message);}}
 $('capture').onclick=$('photo').onclick=current;
@@ -173,24 +190,18 @@ async function record(v,a,b,idx,total){
  if(mime.includes('webm'))blob=await repairWebm(blob,Math.max(.1,v.currentTime-a));
  status('Checking playback of clip '+idx+' of '+total,idx/total,true);
  try{await verifyVideo(blob);}catch(e){throw Error('The exported clip could not be played. Choose '+(mime.includes('mp4')?'WebM':'MP4')+' and try again.');}
- add(blob,name+'-clip-'+String(idx).padStart(2,'0')+(mime.includes('mp4')?'.mp4':'.webm'),'video',time(a)+' – '+time(b)+' · Playback checked');}
+ await add(blob,name+'-clip-'+String(idx).padStart(2,'0')+(mime.includes('mp4')?'.mp4':'.webm'),'video',time(a)+' – '+time(b)+' · Playback checked');}
  }finally{v.pause();clearInterval(timer);cancelAnimationFrame(raf);if(recorder.state!=='inactive')recorder.stop();}
  }finally{for(const track of stream.getTracks())track.stop();captured?.getTracks().forEach(track=>track.stop());node?.disconnect();dest?.stream.getTracks().forEach(track=>track.stop());}
 }
 async function clipJob(ranges){recorderType();for(let i=0;i<ranges.length&&!aborted;i++){const v=await workerVideo();try{await record(v,ranges[i][0],ranges[i][1],i+1,ranges.length);}finally{v.pause();v.removeAttribute('src');v.load();v.remove();}}}
 $('cut').onclick=()=>{unlock();run(async()=>{const a=Number($('start').value),b=Math.min(Number($('finish').value),video.duration);if(!Number.isFinite(a)||!Number.isFinite(b)||a<0||b<=a||b-a<.1)throw Error('Choose a valid start and end (at least 0.1 seconds apart).');await clipJob([[a,b]]);});};
 $('split').onclick=()=>{unlock();run(async()=>{const l=Number($('length').value==='custom'?$('custom').value:$('length').value);if(!Number.isFinite(l)||l<1)throw Error('Enter a clip duration of at least one second.');const n=Math.ceil(video.duration/l);if(n>100)throw Error('Choose a longer duration (maximum 100 clips per batch).');const ranges=Array.from({length:n},(_,i)=>[i*l,Math.min((i+1)*l,video.duration)]);await clipJob(ranges);});};
+
+// ---------------- ZIP ----------------
 const crcTable=Array.from({length:256},(_,n)=>{let c=n;for(let i=0;i<8;i++)c=c&1?0xedb88320^(c>>>1):c>>>1;return c>>>0});
-async function blobCRC(blob){
- let crc=0xffffffff;const block=1024*1024;
- for(let offset=0;offset<blob.size;offset+=block){
-  if(aborted)throw Error('Cancelled');
-  const bytes=new Uint8Array(await blob.slice(offset,offset+block).arrayBuffer());
-  for(let i=0;i<bytes.length;i++)crc=crcTable[(crc^bytes[i])&255]^(crc>>>8);
- }
- return (crc^0xffffffff)>>>0;
-}
-const ZIP_TARGET=250*1024*1024;
+// FIX 2: smaller ZIP parts (100 MB) so the browser never runs out of memory
+const ZIP_TARGET=100*1024*1024;
 function groupZip(items,limit=ZIP_TARGET){
  const parts=[];let part=[],total=0;
  for(const r of items){
@@ -204,20 +215,27 @@ function groupZip(items,limit=ZIP_TARGET){
 function uniqueNames(items){
  const seen=new Set();return items.map(r=>{const cleaned=(r.filename.replace(/[\\/]/g,'_')||'media').slice(0,200).replace(/^[.]+/,'_');let filename=cleaned,k=2;while(seen.has(filename.toLowerCase())){const pos=cleaned.lastIndexOf('.');filename=pos>0?cleaned.slice(0,pos)+'-'+k+cleaned.slice(pos):cleaned+'-'+k;k++;}seen.add(filename.toLowerCase());return {...r,filename};});
 }
+// FIX 3: each file is read ONCE (CRC + data from the same bytes) and the
+// event loop is given a breath between files.
 async function buildZip(items,onProgress=()=>{}){
- const local=[],central=[];let offset=0,centralSize=0;
+ const parts=[],central=[];let offset=0,centralSize=0;
  const date=new Date(),dosDate=((Math.max(1980,date.getFullYear())-1980)<<9)|((date.getMonth()+1)<<5)|date.getDate(),dosTime=(date.getHours()<<11)|(date.getMinutes()<<5)|(date.getSeconds()>>1);
  for(const r of uniqueNames(items)){
   if(aborted)throw Error('Cancelled');
-  const crc=await blobCRC(r.blob),len=r.blob.size,nb=new TextEncoder().encode(r.filename);
+  const bytes=new Uint8Array(await r.blob.arrayBuffer());
+  let crc=0xffffffff;
+  for(let i=0;i<bytes.length;i++)crc=crcTable[(crc^bytes[i])&255]^(crc>>>8);
+  crc=(crc^0xffffffff)>>>0;
+  const len=bytes.length,nb=new TextEncoder().encode(r.filename);
   const h=new Uint8Array(30),d=new DataView(h.buffer);d.setUint32(0,0x04034b50,true);d.setUint16(4,20,true);d.setUint16(6,0x800,true);d.setUint16(10,dosTime,true);d.setUint16(12,dosDate,true);d.setUint32(14,crc,true);d.setUint32(18,len,true);d.setUint32(22,len,true);d.setUint16(26,nb.length,true);
   const ch=new Uint8Array(46),cd=new DataView(ch.buffer);cd.setUint32(0,0x02014b50,true);cd.setUint16(4,20,true);cd.setUint16(6,20,true);cd.setUint16(8,0x800,true);cd.setUint16(12,dosTime,true);cd.setUint16(14,dosDate,true);cd.setUint32(16,crc,true);cd.setUint32(20,len,true);cd.setUint32(24,len,true);cd.setUint16(28,nb.length,true);cd.setUint32(42,offset,true);
-  local.push(h,nb,r.blob);central.push(ch,nb);offset+=h.length+nb.length+len;centralSize+=ch.length+nb.length;
+  parts.push(h,nb,bytes);central.push(ch,nb);offset+=h.length+nb.length+len;centralSize+=ch.length+nb.length;
   onProgress();
+  await tick();
  }
  if(offset+centralSize>0xffffffff)throw Error('ZIP part is too large.');
  const end=new Uint8Array(22),ed=new DataView(end.buffer);ed.setUint32(0,0x06054b50,true);ed.setUint16(8,items.length,true);ed.setUint16(10,items.length,true);ed.setUint32(12,centralSize,true);ed.setUint32(16,offset,true);
- return new Blob([...local,...central,end],{type:'application/zip'});
+ return new Blob([...parts,...central,end],{type:'application/zip'});
 }
 function offerZip(blob,filename,count){
  const url=URL.createObjectURL(blob);zipUrls.push(url);const a=document.createElement('a');a.className='ziplink';a.href=url;a.download=filename;const label=document.createElement('span');label.textContent='Download '+filename;const sub=document.createElement('small');sub.textContent=count+' files · '+size(blob.size);a.append(label,sub);$('ziplinks').append(a);
@@ -230,6 +248,7 @@ $('downloadall').onclick=async()=>{
   const groups=groupZip(results);for(let i=0;i<groups.length;i++){
    const blob=await buildZip(groups[i],()=>{processed++;status('Preparing ZIP: '+processed+' / '+results.length,processed/results.length,true);});
    offerZip(blob,groups.length===1?'clipframe-media.zip':'clipframe-media-part-'+String(i+1).padStart(2,'0')+'.zip',groups[i].length);
+   await tick();
   }
   $('ziphint').textContent=groups.length===1?'ZIP ready. Tap the download link below.':'All files are ready in '+groups.length+' ZIP parts. Tap each link to download every part.';
   status('ZIP ready. Click the prepared download link(s) in Extracted media.',1);$('ziparea').scrollIntoView({behavior:'smooth',block:'center'});
@@ -237,6 +256,8 @@ $('downloadall').onclick=async()=>{
   invalidateZip();$('ziparea').hidden=true;status(aborted?'ZIP cancelled. Try again.':'Could not prepare ZIP: '+e.message);
  }finally{busy=false;controls();}
 };
+
+// ---------------- Links / YouTube ----------------
 function parseYoutubeUrl(raw){
  let u;try{u=new URL(raw.trim());}catch(e){return null;}
  if(!['https:','http:'].includes(u.protocol))return null;
@@ -288,7 +309,7 @@ $('ytrecord').onclick=async()=>{
  if(busy||!ytId)return;const seg=updateYT();if(!seg)return;
  if(!navigator.mediaDevices?.getDisplayMedia||!window.MediaRecorder){$('ytstatus').textContent='Tab recording is unavailable here. Use desktop Chrome, or import an authorized video file.';return;}
  if(seg.duration>600){$('ytstatus').textContent='Choose 10 minutes or less for each tab recording.';return;}
- let stream=null,rec=null,timer=null,clock=null,started=0,chunks=[],cancelled=false;
+ let stream=null,rec=null,timer=null,clock=null,started=0,chunks=[];
  try{
   busy=true;aborted=false;controls();$('ytstatus').textContent='Select only the YouTube browser tab, and enable tab audio if needed.';
   stream=await navigator.mediaDevices.getDisplayMedia({video:{frameRate:{ideal:30}},audio:true,preferCurrentTab:false,selfBrowserSurface:'exclude'});
@@ -305,7 +326,7 @@ $('ytrecord').onclick=async()=>{
   await finished;clearTimeout(timer);clearInterval(clock);stream.getTracks().forEach(t=>t.stop());stream=null;
   const recordedDuration=Math.max(.1,(performance.now()-started)/1000);let blob=new Blob(chunks,{type:rec.mimeType.split(';')[0]});if(!blob.size)throw Error('No recording was captured.');
   if(blob.type.includes('webm'))blob=await repairWebm(blob,recordedDuration);
-  await verifyVideo(blob);add(blob,'youtube-tab-'+ytId+'-'+Date.now()+(blob.type.includes('mp4')?'.mp4':'.webm'),'video','Tab recording · '+time(recordedDuration));
+  await verifyVideo(blob);await add(blob,'youtube-tab-'+ytId+'-'+Date.now()+(blob.type.includes('mp4')?'.mp4':'.webm'),'video','Tab recording · '+time(recordedDuration));
   $('ytstatus').textContent='Tab recording is ready in Extracted media.';
  }catch(e){$('ytstatus').textContent=e.name==='NotAllowedError'?'Recording permission was cancelled or denied.':e.message||'Unable to record the tab.';}
  finally{clearTimeout(timer);clearInterval(clock);if(rec&&rec.state!=='inactive')rec.stop();stream?.getTracks().forEach(t=>t.stop());ytSession=null;$('ytstop').disabled=true;busy=false;controls();}
